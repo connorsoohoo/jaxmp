@@ -11,6 +11,8 @@ import trimesh
 import trimesh.bounds
 import yourdfpy
 
+import numpy as onp
+
 import jax
 from jax import Array
 import jax.numpy as jnp
@@ -358,11 +360,22 @@ class RobotColl:
         batch_size = cfg.shape[:-1]
         coll = self.at_joints(kin, cfg)
         if isinstance(coll, CollGeom):
-            dist = collide(
-                coll.reshape(*batch_size, 1, -1), coll.reshape(*batch_size, -1, 1)
-            ).dist
-            dist = dist * self.self_coll_mat
-            dist = dist.min(axis=(-2, -1))
+            # Collide only the registered self-collision pairs rather than the
+            # full C x C product (which was then masked by self_coll_mat). The
+            # dense form scales O(C^2) in pairwise distances -- 441 for a 21-body
+            # robot vs. the ~n_pairs the mask actually keeps -- and dominates
+            # compile/runtime for larger robots. self_coll_mat is a static 0/1
+            # matrix, so the pair indices are known ahead of time.
+            _mat = onp.asarray(self.self_coll_mat)
+            _idx_0, _idx_1 = onp.triu(_mat, k=1).nonzero()
+            pair_dist = collide(
+                coll.slice(..., jnp.asarray(_idx_0)),
+                coll.slice(..., jnp.asarray(_idx_1)),
+            ).dist  # (*batch, n_pairs)
+            # Preserve the original masked-min semantics: masked-out (non-pair)
+            # entries contributed 0 to the min, clamping the result at 0 -- i.e.
+            # a non-negative return means "no self-collision".
+            dist = jnp.minimum(pair_dist.min(axis=-1), 0.0)
             assert dist.shape == batch_size
             return dist
         else:
